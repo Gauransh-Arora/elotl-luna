@@ -44,11 +44,19 @@ const (
 	SubnetsDescriptionCacheKey = "aws.eks.subnets_description"
 )
 
+// The EC2 error codes that RunInstances answers with when the instance can't be had right now.
+// https://docs.aws.amazon.com/AWSEC2/latest/APIReference/errors-overview.html
 const (
-	// TODO: handle other ec2 errors. https://docs.aws.amazon.com/AWSEC2/latest/APIReference/errors-overview.html
 	EC2ErrorInsufficientInstanceCapacity      = "InsufficientInstanceCapacity"
 	EC2ErrorInsufficientFreeAddressesInSubnet = "InsufficientFreeAddressesInSubnet"
 	EC2ErrorMaxSpotInstanceCountExceeded      = "MaxSpotInstanceCountExceeded"
+	// The type isn't offered in that Availability Zone.
+	EC2ErrorUnsupported = "Unsupported"
+	// Other capacity shortages: the type, or the hosts that would run it, are full.
+	EC2ErrorInsufficientCapacity     = "InsufficientCapacity"
+	EC2ErrorInsufficientHostCapacity = "InsufficientHostCapacity"
+	// The spot price is above the maximum that Luna may pay.
+	EC2ErrorSpotMaxPriceTooLow = "SpotMaxPriceTooLow"
 )
 
 // Pattern to match AWS EC2ErrorInsufficientInstanceCapacity suggestion of alternative zone with available capacity
@@ -557,9 +565,10 @@ func runInstanceError(
 				subnet, err)
 			retErr.Code = cloudprovider.NodeCreationErrorInsufficientFreeAddresses
 			return altZones, retErr
-		case EC2ErrorInsufficientInstanceCapacity:
+		case EC2ErrorInsufficientInstanceCapacity, EC2ErrorUnsupported, EC2ErrorInsufficientCapacity,
+			EC2ErrorInsufficientHostCapacity, EC2ErrorSpotMaxPriceTooLow:
 			klog.Errorf(
-				"RunInstances failed because of insufficient instance capacity %s: %s",
+				"RunInstances failed because of insufficient capacity for instance type %s: %s",
 				instanceType, err)
 			altZones = getAltZones(err.Error())
 			retErr.Code = cloudprovider.NodeCreationErrorOutOfCapacity

@@ -15,9 +15,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/eks"
 	ekstypes "github.com/aws/aws-sdk-go-v2/service/eks/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
+	"github.com/aws/smithy-go"
 	"github.com/elotl-luna/elotl-luna/pkg/cloudprovider"
 	"github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type MockAWSClient struct {
@@ -857,4 +859,94 @@ func TestGetAltZones(t *testing.T) {
 	msg3 := "You cannot currently get g5.12xlarge capacity in any Availability Zone so just pony up more money for a better instance type."
 	altZones = getAltZones(msg3)
 	assert.Equal(t, len(altZones), 0)
+}
+
+// apiError is a failed AWS call, as the SDK reports it.
+type apiError struct {
+	code    string
+	message string
+}
+
+func (e apiError) Error() string                 { return e.code + ": " + e.message }
+func (e apiError) ErrorCode() string             { return e.code }
+func (e apiError) ErrorMessage() string          { return e.message }
+func (e apiError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
+
+// Every code that means "not now, try another type or zone" is turned into a ScaleUpError, so that Luna backs off
+// instead of asking for the same instance type again.
+func TestRunInstanceErrorMapsTheCapacityCodes(t *testing.T) {
+	capacityMessage := "You can currently get g5.12xlarge capacity by not specifying an Availability Zone in your request or choosing us-west-2b, us-west-2c."
+	for _, test := range []struct {
+		name         string
+		code         string
+		message      string
+		want         cloudprovider.ErrorCode
+		wantAltZones []string
+	}{
+		{
+			name:         "insufficient instance capacity",
+			code:         EC2ErrorInsufficientInstanceCapacity,
+			message:      capacityMessage,
+			want:         cloudprovider.NodeCreationErrorOutOfCapacity,
+			wantAltZones: []string{"us-west-2b", "us-west-2c"},
+		},
+		{
+			name:    "the type isn't offered in that zone",
+			code:    EC2ErrorUnsupported,
+			message: "Your requested instance type (g5.xlarge) is not supported in your requested Availability Zone (us-east-1a).",
+			want:    cloudprovider.NodeCreationErrorOutOfCapacity,
+		},
+		{
+			name:    "insufficient capacity",
+			code:    EC2ErrorInsufficientCapacity,
+			message: "There is no capacity available for the instance type.",
+			want:    cloudprovider.NodeCreationErrorOutOfCapacity,
+		},
+		{
+			name:    "insufficient host capacity",
+			code:    EC2ErrorInsufficientHostCapacity,
+			message: "There is not enough capacity on the host for the instance type.",
+			want:    cloudprovider.NodeCreationErrorOutOfCapacity,
+		},
+		{
+			name:    "the spot price is above the maximum",
+			code:    EC2ErrorSpotMaxPriceTooLow,
+			message: "Your Max Spot Price is below the current Spot price.",
+			want:    cloudprovider.NodeCreationErrorOutOfCapacity,
+		},
+		{
+			name:    "insufficient free addresses in the subnet",
+			code:    EC2ErrorInsufficientFreeAddressesInSubnet,
+			message: "There are not enough free addresses in subnet subnet-1.",
+			want:    cloudprovider.NodeCreationErrorInsufficientFreeAddresses,
+		},
+		{
+			name:    "the spot instance quota is used up",
+			code:    EC2ErrorMaxSpotInstanceCountExceeded,
+			message: "Max spot instance count exceeded.",
+			want:    cloudprovider.NodeCreationErrorLimitExceeded,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			altZones, err := runInstanceError(apiError{test.code, test.message}, "g5.xlarge", 2, "subnet-1", true)
+
+			require.Error(t, err)
+			var scaleUpError *cloudprovider.ScaleUpError
+			require.ErrorAs(t, err, &scaleUpError)
+			assert.Equal(t, test.want, scaleUpError.Code)
+			assert.Equal(t, 2, scaleUpError.NumFailedNodes)
+			assert.Equal(t, "subnet-1", scaleUpError.Subnet)
+			assert.True(t, scaleUpError.Spot)
+			assert.Equal(t, test.wantAltZones, altZones)
+		})
+	}
+}
+
+// A code that Luna doesn't know is passed on as it is: the caller can't back off for a reason nobody decided on.
+func TestRunInstanceErrorLeavesUnknownCodesAlone(t *testing.T) {
+	unknown := apiError{"VcpuLimitExceeded", "Your quota allows for 0 more running instance(s)."}
+
+	_, err := runInstanceError(unknown, "g5.xlarge", 1, "subnet-1", false)
+
+	require.Equal(t, unknown, err)
 }
